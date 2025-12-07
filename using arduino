@@ -1,0 +1,161 @@
+const int TEMP_PIN = A0;   // LM35 output
+const int FAN_PIN  = 9;    // PWM -> MOSFET gate (through 220Ω)
+const int RED_PIN  = 5;    // PWM red LED (220Ω)
+const int GRN_PIN  = 6;    // PWM green LED (220Ω)
+const int BLU_PIN  = 3;    // PWM blue LED (220Ω)
+
+// Temperature thresholds (°C) - adjust to your environment
+float MIN_TEMP = 26.0;   // below: fan OFF, color blue
+float MAX_TEMP = 36.0;   // above: fan at capped max, color red
+
+// PWM safety & smoothing parameters (tweak if you replace MOSFET/heatsink)
+const int MIN_PWM = 10;      // minimum effective PWM when fan turns on
+const int MAX_PWM = 200;     // cap top PWM to reduce IRFZ44N stress (0..255)
+const int SLEW_STEP = 8;     // how much PWM can change each update (smooth ramp)
+const int SMOOTH_SAMPLES = 6;// moving average samples for LM35
+const unsigned long SAMPLE_MS = 400UL; // update interval (ms)
+const bool COMMON_ANODE = false; // set true if you have common-anode LED (we assume common-cathode)
+
+// internal buffers/state
+int samples[SMOOTH_SAMPLES];
+int sIndex = 0;
+bool samplesFilled = false;
+int currentPWM = 0;
+
+void setup() {
+  Serial.begin(9600);
+  pinMode(FAN_PIN, OUTPUT);
+  pinMode(RED_PIN, OUTPUT);
+  pinMode(GRN_PIN, OUTPUT);
+  pinMode(BLU_PIN, OUTPUT);
+
+  // init smoothing buffer
+  for (int i = 0; i < SMOOTH_SAMPLES; ++i) samples[i] = 0;
+
+  // start outputs safe
+  analogWrite(FAN_PIN, 0);
+  writeRGB(0, 0, 255); // blue at start
+}
+
+/* ---------- Helpers ---------- */
+
+// clamp float to [lo,hi]
+float clampf(float v, float lo, float hi) {
+  if (v < lo) return lo;
+  if (v > hi) return hi;
+  return v;
+}
+
+// linear interpolation
+float lerp(float a, float b, float t) {
+  return a + t * (b - a);
+}
+
+// convert float (0..255) to PWM int safely
+int toPWM(float v) {
+  v = clampf(v, 0.0f, 255.0f);
+  return (int)(v + 0.5f);
+}
+
+// Read LM35 with moving-average smoothing and convert to °C
+float readTempC() {
+  int raw = analogRead(TEMP_PIN);
+  samples[sIndex++] = raw;
+  if (sIndex >= SMOOTH_SAMPLES) { sIndex = 0; samplesFilled = true; }
+
+  long sum = 0;
+  int count = samplesFilled ? SMOOTH_SAMPLES : sIndex;
+  if (count == 0) count = 1;
+  for (int i = 0; i < count; ++i) sum += samples[i];
+  float avgRaw = (float)sum / (float)count;
+
+  float voltage = avgRaw * (5.0f / 1023.0f);    // ADC -> volts (assuming 5V ref)
+  float tempC = voltage * 100.0f;               // LM35: 10 mV / °C => V*100 = °C
+  return tempC;
+}
+
+// Convert normalized value (0..1) to RGB across Blue->Green->Red gradient
+void normToRGB(float n, int &r, int &g, int &b) {
+  n = clampf(n, 0.0f, 1.0f);
+  if (n <= 0.5f) {
+    float t = n / 0.5f; // 0..1 from blue->green
+    r = 0;
+    g = toPWM(lerp(0.0f, 255.0f, t));
+    b = toPWM(lerp(255.0f, 0.0f, t));
+  } else {
+    float t = (n - 0.5f) / 0.5f; // 0..1 green->red
+    r = toPWM(lerp(0.0f, 255.0f, t));
+    g = toPWM(lerp(255.0f, 0.0f, t));
+    b = 0;
+  }
+}
+
+// Write RGB to pins, handle common-anode if needed
+void writeRGB(int r, int g, int b) {
+  r = clampf(r,0,255); g = clampf(g,0,255); b = clampf(b,0,255);
+  if (COMMON_ANODE) {
+    analogWrite(RED_PIN, 255 - r);
+    analogWrite(GRN_PIN, 255 - g);
+    analogWrite(BLU_PIN, 255 - b);
+  } else {
+    analogWrite(RED_PIN, r);
+    analogWrite(GRN_PIN, g);
+    analogWrite(BLU_PIN, b);
+  }
+}
+
+// Ramp PWM slowly toward target (slew-rate limiter)
+int rampPWM(int current, int target) {
+  if (current == target) return current;
+  if (abs(target - current) <= SLEW_STEP) return target;
+  if (target > current) return current + SLEW_STEP;
+  return current - SLEW_STEP;
+}
+
+/* ---------- Main loop ---------- */
+void loop() {
+  static unsigned long last = 0;
+  unsigned long now = millis();
+  if (now - last < SAMPLE_MS) return;
+  last = now;
+
+  // read temperature
+  float temp = readTempC();
+
+  // normalize into 0..1 across MIN_TEMP..MAX_TEMP
+  float norm;
+  if (temp <= MIN_TEMP) norm = 0.0f;
+  else if (temp >= MAX_TEMP) norm = 1.0f;
+  else norm = (temp - MIN_TEMP) / (MAX_TEMP - MIN_TEMP);
+
+  // desired PWM linear from normalized value
+  int desired = toPWM(norm * 255.0f);
+
+  // enforce minimum jump (avoid long partial conduction)
+  if (desired > 0 && desired < MIN_PWM) desired = MIN_PWM;
+
+  // cap top PWM to protect IRFZ44N (no heatsink)
+  if (desired > MAX_PWM) desired = MAX_PWM;
+
+  // ramp smoothly
+  currentPWM = rampPWM(currentPWM, desired);
+
+  // compute RGB color
+  int rVal, gVal, bVal;
+  normToRGB(norm, rVal, gVal, bVal);
+
+  // apply outputs
+  analogWrite(FAN_PIN, currentPWM);
+  writeRGB(rVal, gVal, bVal);
+
+  // debug info
+  Serial.print("Temp(C): "); Serial.print(temp, 2);
+  Serial.print("  Norm: "); Serial.print(norm, 2);
+  Serial.print("  DesiredPWM: "); Serial.print(desired);
+  Serial.print("  RunningPWM: "); Serial.print(currentPWM);
+  Serial.print("  RGB: "); Serial.print(rVal); Serial.print(","); Serial.print(gVal); Serial.print(","); Serial.println(bVal);
+
+  if (desired > MAX_PWM) {
+    Serial.println("WARNING: desired PWM exceeded MAX_PWM; output capped to protect MOSFET.");
+  }
+}
